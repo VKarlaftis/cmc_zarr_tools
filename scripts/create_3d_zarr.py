@@ -6,12 +6,13 @@ import sys
 
 def main():
     nargs = len(sys.argv)-1
-    if nargs<3:
-        print("\nUsage: create_3d_zarr <input_dir> <ref_slice> <output_zarr>\n")
+    if nargs<4:
+        print("\nUsage: create_3d_zarr <input_dir> <ref_slice> <output_zarr> <slice_axis>\n")
         exit(1)
     
     # Do the imports after the help
     from pathlib import Path
+    import re
     import zarr
     import numpy as np
     import nibabel as nib
@@ -19,8 +20,13 @@ def main():
     slice_dir = Path(sys.argv[1])
     ref_file = Path(sys.argv[2])
     output_file = Path(sys.argv[3])
+    slice_axis = sys.argv[4].lower()
 
-    slice_files = sorted(slice_dir.glob('*.nii.gz'))
+    def natural_key(path):
+        parts = re.split(r'(\d+)', path.name)
+        return [int(p) if p.isdigit() else p.lower() for p in parts]
+
+    slice_files = sorted(slice_dir.glob('*.nii.gz'), key=natural_key)
 
     if len(slice_files) == 0:
         raise ValueError(f'No slices found in {slice_dir}')
@@ -32,17 +38,50 @@ def main():
     # Create output Zarr group
     root = zarr.open_group(str(output_file), mode='w', zarr_format=2)
 
-    # Input slices are stored as 3D volumes with data in the first x-plane
+    # Input slices are stored as 3D volumes; a 4th dimension is allowed only as a singleton axis or a 3-vector channel axis.
     first_img = nib.load(str(slice_files[0]))
-    first_plane = np.asarray(first_img.dataobj[0, :, :], dtype=np.float32)
-    y, z = first_plane.shape
-    x = len(slice_files)
+    fshape = first_img.shape
+    if len(fshape) == 4:
+        if fshape[3] == 1:
+            vector_channels = 1
+            spatial_shape = fshape[:3]
+        elif fshape[3] == 3:
+            vector_channels = 3
+            spatial_shape = fshape[:3]
+        else:
+            raise ValueError(f'4D input is only supported when the last dimension has length 3, got {fshape[3]}')
+    elif len(fshape) == 3:
+        vector_channels = 1
+        spatial_shape = fshape
+    else:
+        raise ValueError(f'Unsupported input rank: {len(fshape)}. Expected 3D or 4D with a 3-vector channel axis.')
 
-    # Store as (Z, Y, X) to match axis annotation [z, y, x]
+    if slice_axis == 'sagittal':
+        y, z = spatial_shape[1], spatial_shape[2]
+        slices_per_file = spatial_shape[0]
+        x = len(slice_files) * slices_per_file
+        chunks = (spatial_shape[2], spatial_shape[1], 1)
+    elif slice_axis == 'coronal':
+        x, z = spatial_shape[0], spatial_shape[2]
+        slices_per_file = spatial_shape[1]
+        y = len(slice_files) * slices_per_file
+        chunks = (spatial_shape[2], 1, spatial_shape[0])
+    elif slice_axis == 'axial':
+        x, y = spatial_shape[0], spatial_shape[1]
+        slices_per_file = spatial_shape[2]
+        z = len(slice_files) * slices_per_file
+        chunks = (1, spatial_shape[1], spatial_shape[0])
+    else:
+        raise ValueError(f"Unknown slice axis: {slice_axis}, expecting 'coronal', 'sagittal', or 'axial'.")
+
+    # Store as (Z, Y, X[, C]) to match axis annotation [z, y, x, c]
+    arr0_shape = (z, y, x) + ((vector_channels,) if vector_channels == 3 else ())
+    arr0_chunks = tuple(min(1024, c) for c in chunks) + ((3,) if vector_channels == 3 else ())
+
     arr0 = root.create_array(
         '0',
-        shape=(z, y, x),
-        chunks=(min(1024, z), min(1024, y), 1),
+        shape=arr0_shape,
+        chunks=arr0_chunks,
         dtype='float32',
     )
 
@@ -64,28 +103,38 @@ def main():
 
     # Initialise multiscales
     max_levels = 6
-    xy_switch_threshold = 512
-    min_yz_size = 32
+    switch_threshold = 512
+    min_plane_size = 32
 
     levels = []
     cum_fx, cum_fy, cum_fz = 1, 1, 1
     cur_x, cur_y, cur_z = x, y, z
 
     for level_idx in range(1, max_levels + 1):
-        if min(cur_y, cur_z) < min_yz_size:
+        # Determine main axis (stacking) and the two in-plane axes
+        main_axis = {'sagittal': 'x', 'coronal': 'y', 'axial': 'z'}[slice_axis]
+        axes_cur = {'x': cur_x, 'y': cur_y, 'z': cur_z}
+        in_axes = [a for a in ('x', 'y', 'z') if a != main_axis]
+
+        plane_min = min(axes_cur[in_axes[0]], axes_cur[in_axes[1]])
+        if plane_min < min_plane_size:
             break
 
-        use_x_downsample = (min(cur_y, cur_z) <= xy_switch_threshold) and (cur_x >= 2)
-        step_fx = 2 if use_x_downsample else 1
-        step_fy = 2 if cur_y >= 2 else 1
-        step_fz = 2 if cur_z >= 2 else 1
+        use_main_downsample = (plane_min <= switch_threshold) and (axes_cur[main_axis] >= 2)
 
-        if (step_fx, step_fy, step_fz) == (1, 1, 1):
+        step = {}
+        for a in ('x', 'y', 'z'):
+            if a == main_axis:
+                step[a] = 2 if use_main_downsample else 1
+            else:
+                step[a] = 2 if axes_cur[a] >= 2 else 1
+
+        if (step['x'], step['y'], step['z']) == (1, 1, 1):
             break
 
-        cum_fx *= step_fx
-        cum_fy *= step_fy
-        cum_fz *= step_fz
+        cum_fx *= step['x']
+        cum_fy *= step['y']
+        cum_fz *= step['z']
 
         out_x = x // cum_fx
         out_y = y // cum_fy
@@ -94,12 +143,35 @@ def main():
             break
 
         level_name = str(level_idx)
+        if slice_axis == 'sagittal':
+            level_chunks = (min(512, out_z), min(512, out_y), 1)
+        elif slice_axis == 'coronal':
+            level_chunks = (min(512, out_z), 1, min(512, out_x))
+        elif slice_axis == 'axial':
+            level_chunks = (1, min(512, out_y), min(512, out_x))
+        else:
+            raise ValueError(f"Unknown slice axis: {slice_axis}, expecting 'coronal', 'sagittal', or 'axial'.")
+
+        # Level arrays: include channel axis when present
+        level_shape = (out_z, out_y, out_x) + ((vector_channels,) if vector_channels == 3 else ())
+        level_chunks_full = level_chunks + ((3,) if vector_channels == 3 else ())
+
         level_array = root.create_array(
             level_name,
-            shape=(out_z, out_y, out_x),
-            chunks=(min(512, out_z), min(512, out_y), 1),
+            shape=level_shape,
+            chunks=level_chunks_full,
             dtype='float32',
         )
+
+        # buffer shape depends on which plane is produced per slice
+        if main_axis == 'x':
+            buffer_shape = (out_z, out_y)
+        elif main_axis == 'y':
+            buffer_shape = (out_z, out_x)
+        else:
+            buffer_shape = (out_y, out_x)
+        if vector_channels == 3:
+            buffer_shape = buffer_shape + (3,)
 
         levels.append({
             'name': level_name,
@@ -113,9 +185,9 @@ def main():
             'x_trim': out_x * cum_fx,
             'y_trim': out_y * cum_fy,
             'z_trim': out_z * cum_fz,
-            'buffer': np.zeros((out_z, out_y), dtype=np.float32),
+            'buffer': np.zeros(buffer_shape, dtype=np.float32),
             'buffer_count': 0,
-            'x_out_idx': 0,
+            'slice_out_idx': 0,
         })
 
         cur_x, cur_y, cur_z = out_x, out_y, out_z
@@ -126,42 +198,129 @@ def main():
 
     for i, p in enumerate(slice_files):
         img = nib.load(str(p))
-        data_yz = np.asarray(img.dataobj[0, :, :], dtype=np.float32)
 
-        if data_yz.shape != (y, z):
-            raise ValueError(f'shape mismatch for {p.name}: {data_yz.shape} != {(y, z)}')
+        # iterate over all slices contained in this file along the stacking axis
+        for s in range(slices_per_file):
+            global_idx = i * slices_per_file + s
 
-        # Store directly to Zarr: data is (Y, Z), store transposed to arr0[Z, Y, X]
-        arr0[:, :, i] = data_yz.T
-        
-        # Track min/max
-        smin = float(data_yz.min())
-        smax = float(data_yz.max())
-        if smin < overall_min:
-            overall_min = smin
-        if smax > overall_max:
-            overall_max = smax
-
-        # Write pyramid levels from the same slice
-        for lvl in levels:
-            if i >= lvl['x_trim']:
-                continue
-
-            d2 = data_yz[:lvl['y_trim'], :lvl['z_trim']]
-            yz_down = d2.reshape(
-                lvl['out_y'], lvl['cum_fy'], lvl['out_z'], lvl['cum_fz']
-            ).mean(axis=(1, 3), dtype=np.float32)
-
-            if lvl['cum_fx'] == 1:
-                lvl['array'][:, :, i] = yz_down.T
+            if slice_axis == 'sagittal':
+                data_plane = np.asarray(img.dataobj[s, :, :, ...], dtype=np.float32)
+                expected_shape = (y, z)
+                main_axis = 'x'
+            elif slice_axis == 'coronal':
+                data_plane = np.asarray(img.dataobj[:, s, :, ...], dtype=np.float32)
+                expected_shape = (x, z)
+                main_axis = 'y'
+            elif slice_axis == 'axial':
+                data_plane = np.asarray(img.dataobj[:, :, s, ...], dtype=np.float32)
+                expected_shape = (x, y)
+                main_axis = 'z'
             else:
-                lvl['buffer'] += yz_down.T
-                lvl['buffer_count'] += 1
-                if lvl['buffer_count'] == lvl['cum_fx']:
-                    lvl['array'][:, :, lvl['x_out_idx']] = (lvl['buffer'] / lvl['cum_fx']).astype(np.float32, copy=False)
-                    lvl['x_out_idx'] += 1
-                    lvl['buffer'].fill(0)
-                    lvl['buffer_count'] = 0
+                raise ValueError(f"Unknown slice axis: {slice_axis}, expecting 'coronal', 'sagittal', or 'axial'.")
+
+            if len(fshape) == 4 and fshape[3] == 1:
+                data_plane = np.squeeze(data_plane, axis=-1)
+
+            if vector_channels == 3:
+                if data_plane.ndim != 3 or data_plane.shape[2] != 3:
+                    raise ValueError(f'4D input must expose a trailing channel axis of length 3; got {data_plane.shape} for {p.name} slice {s}')
+                spatial_plane = data_plane[..., :3]
+            else:
+                if data_plane.ndim != 2:
+                    raise ValueError(f'shape mismatch for {p.name} slice {s}: expected 2D data, got {data_plane.shape}')
+                spatial_plane = data_plane
+
+            if spatial_plane.shape[:2] != expected_shape:
+                raise ValueError(f'shape mismatch for {p.name} slice {s}: {spatial_plane.shape[:2]} != {expected_shape}')
+
+            # write into the full-resolution array (transpose so data aligns Z,Y,X)
+            if vector_channels == 3:
+                plane_for_store = spatial_plane.transpose(1, 0, 2)
+                if main_axis == 'x':
+                    arr0[:, :, global_idx, :] = plane_for_store
+                elif main_axis == 'y':
+                    arr0[:, global_idx, :, :] = plane_for_store
+                else:
+                    arr0[global_idx, :, :, :] = plane_for_store
+            else:
+                plane_for_store = spatial_plane.T
+                if main_axis == 'x':
+                    arr0[:, :, global_idx] = plane_for_store
+                elif main_axis == 'y':
+                    arr0[:, global_idx, :] = plane_for_store
+                else:
+                    arr0[global_idx, :, :] = plane_for_store
+
+            # Track min/max
+            smin = float(spatial_plane.min())
+            smax = float(spatial_plane.max())
+            if smin < overall_min:
+                overall_min = smin
+            if smax > overall_max:
+                overall_max = smax
+
+            # Write pyramid levels from the same slice
+            for lvl in levels:
+                if main_axis == 'x' and global_idx >= lvl['x_trim']:
+                    continue
+                if main_axis == 'y' and global_idx >= lvl['y_trim']:
+                    continue
+                if main_axis == 'z' and global_idx >= lvl['z_trim']:
+                    continue
+
+                dims = {'x': ('y', 'z'), 'y': ('x', 'z'), 'z': ('x', 'y')}[main_axis]
+                cum0 = lvl[f'cum_f{dims[0]}']
+                cum1 = lvl[f'cum_f{dims[1]}']
+                out0 = lvl[f'out_{dims[0]}']
+                out1 = lvl[f'out_{dims[1]}']
+                trim0 = out0 * cum0
+                trim1 = out1 * cum1
+                d2 = spatial_plane[:trim0, :trim1]
+
+                if vector_channels == 3:
+                    plane_down = d2.reshape(out0, cum0, out1, cum1, 3).mean(axis=(1, 3), dtype=np.float32).transpose(1, 0, 2)
+                else:
+                    plane_down = d2.reshape(out0, cum0, out1, cum1).mean(axis=(1, 3), dtype=np.float32).T
+
+                main_steps = lvl[f'cum_f{main_axis}']
+
+                if main_steps == 1:
+                    if vector_channels == 3:
+                        if main_axis == 'x':
+                            lvl['array'][:, :, global_idx, :] = plane_down
+                        elif main_axis == 'y':
+                            lvl['array'][:, global_idx, :, :] = plane_down
+                        else:
+                            lvl['array'][global_idx, :, :, :] = plane_down
+                    else:
+                        if main_axis == 'x':
+                            lvl['array'][:, :, global_idx] = plane_down
+                        elif main_axis == 'y':
+                            lvl['array'][:, global_idx, :] = plane_down
+                        else:
+                            lvl['array'][global_idx, :, :] = plane_down
+                else:
+                    lvl['buffer'] += plane_down
+                    lvl['buffer_count'] += 1
+                    if lvl['buffer_count'] == main_steps:
+                        averaged = (lvl['buffer'] / main_steps).astype(np.float32, copy=False)
+                        if vector_channels == 3:
+                            if main_axis == 'x':
+                                lvl['array'][:, :, lvl['slice_out_idx'], :] = averaged
+                            elif main_axis == 'y':
+                                lvl['array'][:, lvl['slice_out_idx'], :, :] = averaged
+                            else:
+                                lvl['array'][lvl['slice_out_idx'], :, :, :] = averaged
+                        else:
+                            if main_axis == 'x':
+                                lvl['array'][:, :, lvl['slice_out_idx']] = averaged
+                            elif main_axis == 'y':
+                                lvl['array'][:, lvl['slice_out_idx'], :] = averaged
+                            else:
+                                lvl['array'][lvl['slice_out_idx'], :, :] = averaged
+                        lvl['slice_out_idx'] += 1
+                        lvl['buffer'].fill(0)
+                        lvl['buffer_count'] = 0
 
     # Metadata
     root.attrs['data_min'] = float(overall_min)
@@ -185,22 +344,37 @@ def main():
         ty = 0.5 * (fy - 1) * voxel_y
         tz = 0.5 * (fz - 1) * voxel_z
 
-        datasets.append({
-            'path': path,
-            'coordinateTransformations': [
-                {'type': 'scale', 'scale': [sz, sy, sx]},
-                {'type': 'translation', 'translation': [tz, ty, tx]},
-            ],
-        })
+        if vector_channels == 3:
+            datasets.append({
+                'path': path,
+                'coordinateTransformations': [
+                    {'type': 'scale', 'scale': [sz, sy, sx, 1.0]},
+                    {'type': 'translation', 'translation': [tz, ty, tx, 0.0]},
+                ],
+            })
+        else:
+            datasets.append({
+                'path': path,
+                'coordinateTransformations': [
+                    {'type': 'scale', 'scale': [sz, sy, sx]},
+                    {'type': 'translation', 'translation': [tz, ty, tx]},
+                ],
+            })
+
+    axes_list = [
+        {'name': 'z', 'type': 'space', 'unit': 'millimeter'},
+        {'name': 'y', 'type': 'space', 'unit': 'millimeter'},
+        {'name': 'x', 'type': 'space', 'unit': 'millimeter'},
+    ]
+    if vector_channels == 3:
+        axes_list.append({'name': 'c', 'type': 'channel'})
+
+    coord_scale = [1.0, 1.0, 1.0] + ([1.0] if vector_channels == 3 else [])
 
     root.attrs['multiscales'] = [{
-        'axes': [
-            {'name': 'z', 'type': 'space', 'unit': 'millimeter'},
-            {'name': 'y', 'type': 'space', 'unit': 'millimeter'},
-            {'name': 'x', 'type': 'space', 'unit': 'millimeter'},
-        ],
+        'axes': axes_list,
         'coordinateTransformations': [
-            {'type': 'scale', 'scale': [1.0, 1.0, 1.0]}
+            {'type': 'scale', 'scale': coord_scale}
         ],
         'datasets': datasets,
         'name': '',
@@ -212,9 +386,13 @@ def main():
     nifti_group = root.create_group('nifti')
     nifti_group.create_array('0', shape=(348,), chunks=(348,), dtype='uint8')
 
+    dim_list = [int(x), int(y), int(z)]
+    if vector_channels == 3:
+        dim_list.append(3)
+
     nifti_group.attrs.update({
         'Affine': affine_xyz[:3, :4].tolist(),
-        'Dim': [int(x), int(y), int(z)],
+        'Dim': dim_list,
         'VoxelSize': [voxel_x, voxel_y, voxel_z],
         'Orientation': orientation,
         'SForm': 'aligned_anat',
