@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cmc_zarr_tools"
-version = "0.2.0"
+version = "0.2.1"
 description = "Repository to convert CMCmultimodal data (PSOCT, DTI) from NIfTI to OME-Zarr and visualise them with Neuroglancer"
 authors = [
     { name = "Vasilis Karlaftis", email = "vasilis.karlaftis@ndcn.ox.ac.uk" }
 ]
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.10,<3.16"
 
 dependencies = [
     "nifti-zarr",
